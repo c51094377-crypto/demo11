@@ -1,0 +1,1170 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Three.js GLB Viewer - Ocean & Sky Fix (Flight Sim)</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #1a1a1a; font-family: sans-serif; user-select: none; }
+        #ui-container {
+            position: absolute;
+            top: 20px; left: 50%; transform: translateX(-50%); z-index: 10;
+            background: rgba(255, 255, 255, 0.9); padding: 12px 20px; border-radius: 8px;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+            text-align: center;
+        }
+        #status { font-size: 13px; font-weight: bold; color: #333; margin-top: 8px; line-height: 1.5; }
+
+        /* オンライン対戦・同期用 UI スタイル */
+        #online-container {
+            margin-bottom: 8px;
+            padding-bottom: 8px;
+            border-bottom: 1px solid #ccc;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 10px;
+            font-size: 13px;
+            font-weight: bold;
+        }
+        #my-peer-id { color: #0066cc; background: #eef5ff; padding: 3px 8px; border-radius: 4px;
+        border: 1px solid #b3d1ff; letter-spacing: 1px; }
+        #target-peer-id { padding: 4px 8px;
+        font-size: 12px; border: 1px solid #ccc; border-radius: 4px; outline: none; width: 100px; text-align: center;
+        }
+        #connect-btn { padding: 4px 12px; font-size: 12px; font-weight: bold; background-color: #28a745;
+        color: white; border: none; border-radius: 4px; cursor: pointer; }
+        #connect-btn:hover { background-color: #218838;
+        }
+        #conn-status { color: #666; font-size: 12px;
+        }
+    </style>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+    <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+</head>
+<body>
+
+    <div id="ui-container">
+        <div id="online-container">
+            <span>MY ROOM ID:</span>
+            <span id="my-peer-id">発行中...</span>
+            <input type="text" id="target-peer-id" placeholder="数字IDを入力" pattern="[0-9]*">
+            <button id="connect-btn">決定</button>
+            <span id="conn-status">[未接続]</span>
+   
+      </div>
+
+        <input type="file" id="file-input" accept=".zip,.glb,.gltf">
+        <div id="status">
+            ファイル（.glb / .zip）を選択してください。<br>
+            [1〜6]: 砲塔・武装・デリック操作モード切替 |
+ [Q/E/R/F/T/G]: 各種武装操作 | [Cキー]: カメラ切替
+        </div>
+    </div>
+
+    <canvas id="canvas3d"></canvas>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+       
+  }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+        import { Water } from 'three/addons/objects/Water.js';
+        import { Sky } from 'three/addons/objects/Sky.js';
+ // --- シーン・レンダラー設定 ---
+        const キャンバス = document.querySelector('#canvas3d');
+        const シーン = new THREE.Scene();
+ const レンダラー = new THREE.WebGLRenderer({ canvas: キャンバス, antialias: true, logarithmicDepthBuffer: true });
+        レンダラー.setSize(window.innerWidth, window.innerHeight);
+        レンダラー.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+        レンダラー.toneMapping = THREE.ACESFilmicToneMapping;
+ レンダラー.toneMappingExposure = 1.3; // 黒潰れ防止のための明度調整
+
+        // --- 超広大 空と太陽のシェーダー設定 ---
+        const sky = new Sky();
+ sky.scale.setScalar(450000); // マップに合わせて巨大化
+        シーン.add(sky);
+
+        const sun = new THREE.Vector3();
+        const skyUniforms = sky.material.uniforms;
+ skyUniforms['turbidity'].value = 10;
+        skyUniforms['rayleigh'].value = 2;
+        skyUniforms['mieCoefficient'].value = 0.005;
+        skyUniforms['mieDirectionalG'].value = 0.8;
+
+        const phi = THREE.MathUtils.degToRad(80);
+        const theta = THREE.MathUtils.degToRad(180);
+ sun.setFromSphericalCoords(1, phi, theta);
+        skyUniforms['sunPosition'].value.copy(sun);
+
+        // --- 超広大 海（Water）シェーダー設定 (世界座標 Y=-5) ---
+        const waterGeometry = new THREE.PlaneGeometry(1000000, 1000000);
+ // 1,000,000ユニットの巨大海面
+        const water = new Water(
+            waterGeometry,
+            {
+                textureWidth: 1024,
+                textureHeight: 1024,
+                waterNormals: new THREE.TextureLoader().load('https://threejs.org/examples/textures/waternormals.jpg', function (texture) {
+        
+            texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+                    texture.repeat.set(1000, 1000); // テクスチャの細かさを保つ設定
+                }),
+                sunDirection: sun.clone().normalize(),
+                sunColor: 0xffffff,
+           
+      waterColor: 0x001e0f,
+                distortionScale: 3.7,
+                fog: シーン.fog !== undefined
+            }
+        );
+ water.rotation.x = -Math.PI / 2;
+        water.position.y = -5; // 海面シェーダーを世界座標 Y=-5 に設置
+        シーン.add(water);
+ // --- 船体が真っ黒になる現象を防ぐライティング設定 ---
+        // 1. 上空からの空色と地面からの照り返しを再現する半球光源
+        const ヘミスフィアライト = new THREE.HemisphereLight(0xffffff, 0x444455, 3.0);
+ ヘミスフィアライト.position.set(0, 500, 0);
+        シーン.add(ヘミスフィアライト);
+
+        // 2. 全方向を均一に照らす強力な環境光
+        const アンビエントライト = new THREE.AmbientLight(0xffffff, 2.5);
+ シーン.add(アンビエントライト);
+
+        // 3. 太陽方向からのメイン平行光源
+        const 平行光源 = new THREE.DirectionalLight(0xffffff, 3.5);
+        平行光源.position.copy(sun).multiplyScalar(1000);
+        シーン.add(平行光源);
+ // --- カメラ & 視点操作変数 ---
+        const デフォルトカメラ = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000000);
+ デフォルトカメラ.position.set(0, 5, 20);
+        デフォルトカメラ.lookAt(0, 0, 0);
+        シーン.add(デフォルトカメラ);
+
+        let カメラリスト = [デフォルトカメラ];
+        let アクティブカメラ = デフォルトカメラ;
+        let 現在のカメラ番号 = 0;
+ let 現在のモデル = null;
+
+        // 首振り（Pitch / Yaw）用の回転角度変数
+        let cameraYaw = 0;
+ let cameraPitch = 0;
+        const rotateSpeed = 0.03;
+
+        // 初期カメラのオイラー角・FOVを保存するマップ
+        const baseRotations = new Map();
+ const baseFovs = new Map();
+
+        // --- 飛行メカニクス・オブジェクト変数 ---
+        let flightGroup = null;
+ // scene_8glb グループ
+        let propellerMesh = null;
+ // プロペラ
+        let stickMesh = null;
+ // 操縦桿
+        let initialStickRot = new THREE.Euler();
+        let rightGuns = [];
+ // 機銃発射用ボーン格納配列
+        let leftGuns = [];
+        let bulletProjectiles = [];
+ // 発射された弾丸リスト
+        let shootTimer = 0;
+ // 連射間隔調整用
+
+        // --- 最上型巡洋艦 武装要素管理用変数・配列 ---
+        let currentWeaponMode = 1;
+ // 1〜6の武装操作モード
+        let turret1List = { turrets: [], carriagesL: [], carriagesR: [] };
+        let turret2List = { turrets: [], carriagesL: [], carriagesR: [] };
+        let turret3List = { turrets: [], carriagesL: [], carriagesR: [] };
+        let aaMountsList = { basesL: [], basesR: [], barrelsL: [], barrelsR: [] };
+        let tripleSingleList = { items: [] };
+        let derrickList = { derrick: [], wires: [], baseWireScaleZ: 1.0 };
+
+        // 慣性制御用 velocity / current 変数
+        let t1Vel = 0, t2Vel = 0, t3Vel = 0;
+        let t1cLVel = 0, t1cRVel = 0, t2cLVel = 0, t2cRVel = 0, t3cLVel = 0, t3cRVel = 0;
+        let aaBaseVel = 0, aaBarrelVel = 0;
+        let tripleSingleVel = 0;
+        let derrickVel = 0;
+
+        let propRPM = 0;
+ // プロペラ回転数 (0.0 ~ 1.0)
+        let flightVelocity = new THREE.Vector3(0, 0, 0);
+        let planePitch = 0;
+        let planeRoll = 0;
+        let planeYaw = 0;
+ // 滑らかな操作のためのスムーズ補間用変数
+        let currentStickPitch = 0;
+        let currentStickRoll = 0;
+ // 世界座標計算用ベクトル
+        const flightWorldPos = new THREE.Vector3();
+        function setBaseCameraData(cam) {
+            if (!baseRotations.has(cam)) {
+                baseRotations.set(cam, cam.rotation.clone());
+ }
+            if (!baseFovs.has(cam) && cam.isPerspectiveCamera) {
+                baseFovs.set(cam, cam.fov);
+ }
+        }
+
+        // キー入力状態
+        const キー入力 = { 
+            ArrowUp: false, ArrowDown: false, ArrowLeft: false, ArrowRight: false, 
+            ShiftLeft: false, ShiftRight: false,
+            KeyW: false, KeyS: false, KeyA: false, KeyD: false,
+            KeyQ: false, KeyE: false,
+  
+           KeyR: false, KeyF: false, KeyT: false, KeyG: false,
+            Digit1: false, Digit2: false, Digit3: false, Digit4: false, Digit5: false, Digit6: false
+        };
+ window.addEventListener('keydown', (e) => {
+            if (e.code in キー入力) キー入力[e.code] = true;
+            if (e.key === 'Shift') キー入力.ShiftLeft = true;
+
+            // 武装操作モード切替 (1〜6)
+            if (e.code === 'Digit1') currentWeaponMode = 1;
+            if (e.code === 'Digit2') currentWeaponMode = 2;
+           
+  if (e.code === 'Digit3') currentWeaponMode = 3;
+            if (e.code === 'Digit4') currentWeaponMode = 4;
+            if (e.code === 'Digit5') currentWeaponMode = 5;
+            if (e.code === 'Digit6') currentWeaponMode = 6;
+
+            // Cキーでファイル内カメラを切り替え
+            if (e.code === 'KeyC') {
+          
+       if (カメラリスト.length > 0) {
+                    現在のカメラ番号 = (現在のカメラ番号 + 1) % カメラリスト.length;
+                    アクティブカメラ = カメラリスト[currentIdIndexCheck(現在のカメラ番号)];
+                    cameraYaw = 0;
+                    
+ cameraPitch = 0;
+
+                    if (アクティブカメラ.isPerspectiveCamera) {
+                        アクティブカメラ.aspect = window.innerWidth / window.innerHeight;
+ アクティブカメラ.updateProjectionMatrix();
+                    }
+
+                    updateStatusText();
+ }
+            }
+        });
+ function currentIdIndexCheck(idx) {
+            return idx;
+ }
+
+        window.addEventListener('keyup', (e) => {
+            if (e.code in キー入力) キー入力[e.code] = false;
+            if (e.key === 'Shift') キー入力.ShiftLeft = false;
+        });
+ function updateStatusText() {
+            const statusDiv = document.getElementById('status');
+ const rpmPercent = Math.round(propRPM * 100);
+            const isFlightCam = アクティブカメラ && (アクティブカメラ.name === 'PerspectiveCamera' || アクティブカメラ.name === 'PerspectiveCamera_2');
+ if (isFlightCam) {
+                statusDiv.innerHTML = `カメラ: [${現在のカメラ番号 + 1}/${カメラリスト.length}] ${アクティブカメラ.name} (飛行操作)<br>[Q/E]: 回転数 (${rpmPercent}%) |
+ [W/S/A/D]: 操縦桿 | [Shift]: 機銃発射 | [Cキー]: カメラ切替`;
+            } else {
+                statusDiv.innerHTML = `カメラ: [${現在のカメラ番号 + 1}/${カメラリスト.length}] ${アクティブカメラ.name ||
+ '外部'} (最上型武装操作: モード[${currentWeaponMode}])<br>[1〜6]: 武装モード切替 | [Q/E/R/F/T/G]: 砲塔・旋回・迎角・デリック・ワイヤー操作 | [Cキー]: カメラ切替`;
+ }
+        }
+
+        // --- オンライン（PeerJS）設定 ---
+        let peer = null;
+ let activeConn = null;
+        let currentModelBuffer = null;
+        let currentModelFileName = "";
+        const ID_PREFIX = "viewer-online-id-";
+ function generateNumericID() {
+            return Math.floor(100000 + Math.random() * 900000).toString();
+ }
+
+        function initOnlinePeer() {
+            const numId = generateNumericID();
+ peer = new Peer(ID_PREFIX + numId);
+
+            peer.on('open', (id) => {
+                document.getElementById('my-peer-id').innerText = id.replace(ID_PREFIX, '');
+            });
+ peer.on('connection', (conn) => {
+                setupConnection(conn);
+            });
+ peer.on('error', (err) => {
+                console.error("PeerJS Error:", err);
+                document.getElementById('conn-status').innerText = "[接続エラー]";
+                document.getElementById('conn-status').style.color = "red";
+            });
+ }
+
+        function setupConnection(conn) {
+            activeConn = conn;
+ const onConnectionOpen = () => {
+                document.getElementById('conn-status').innerText = "[接続完了!]";
+ document.getElementById('conn-status').style.color = "green";
+                if (currentModelBuffer) sendModelToOther();
+            };
+
+            if (conn.open) onConnectionOpen();
+            else conn.on('open', onConnectionOpen);
+
+            let incomingChunks = [];
+ let expectedTotalChunks = 0;
+            let receivedFileName = "";
+
+            activeConn.on('data', async (data) => {
+                if (!data) return;
+
+                if (data.type === 'modelStart') {
+                    incomingChunks = new Array(data.totalChunks);
+                    expectedTotalChunks = data.totalChunks;
+     
+                receivedFileName = data.fileName || 'model.glb';
+                    document.getElementById('conn-status').innerText = `[受信中 0%]`;
+                    document.getElementById('conn-status').style.color = "orange";
+                }
+                else if (data.type === 
+ 'modelChunk') {
+                    incomingChunks[data.index] = data.chunk;
+                    const receivedCount = incomingChunks.filter(c => c !== undefined).length;
+                    const progress = Math.floor((receivedCount / expectedTotalChunks) * 100);
+                    document.getElementById('conn-status').innerText = `[受信中 
+ ${progress}%]`;
+
+                    if (receivedCount === expectedTotalChunks) {
+                        document.getElementById('conn-status').innerText = "[モデル構築中...]";
+ let totalByteLength = incomingChunks.reduce((acc, c) => acc + (c ? c.byteLength || c.length || 0 : 0), 0);
+ const mergedBuffer = new Uint8Array(totalByteLength);
+                        let offset = 0;
+                        incomingChunks.forEach(c => {
+                            if (c) {
+                                mergedBuffer.set(new Uint8Array(c), offset);
+                         
+        offset += c.byteLength;
+                            }
+                        });
+ const buffer = mergedBuffer.buffer;
+                        if (receivedFileName.endsWith('.zip')) {
+                            await parseZipBufferInMemory(buffer);
+ } else {
+                            const loader = new GLTFLoader();
+ loader.parse(buffer, '', (gltf) => parseAndSetupModel(gltf));
+                        }
+                        document.getElementById('conn-status').innerText = "[同期完了!]";
+ document.getElementById('conn-status').style.color = "green";
+                    }
+                }
+                else if (data.type === 'SYNC_MOTION') {
+                    if (flightGroup) {
+                        flightGroup.position.set(data.x, data.y, data.z);
+ flightGroup.quaternion.set(data.qx, data.qy, data.qz, data.qw);
+                    }
+                }
+                else if (data.type === 'SYNC_WEAPONS') {
+                    applyRemoteWeaponsState(data.state);
+ }
+            });
+ activeConn.on('close', () => {
+                document.getElementById('conn-status').innerText = "[切断されました]";
+                document.getElementById('conn-status').style.color = "#666";
+            });
+ }
+
+        async function sendModelToOther() {
+            if (activeConn && activeConn.open && currentModelBuffer) {
+                document.getElementById('conn-status').innerText = "[送信中 0%]";
+ document.getElementById('conn-status').style.color = "orange";
+                
+                const chunkSize = 16 * 1024;
+                const totalChunks = Math.ceil(currentModelBuffer.byteLength / chunkSize);
+ activeConn.send({ type: 'modelStart', totalChunks: totalChunks, fileName: currentModelFileName });
+
+                for (let i = 0; i < totalChunks; i++) {
+                    if (!activeConn || !activeConn.open) break;
+ const start = i * chunkSize;
+                    const end = Math.min(start + chunkSize, currentModelBuffer.byteLength);
+ activeConn.send({ type: 'modelChunk', index: i, chunk: currentModelBuffer.slice(start, end) });
+
+                    if (i % 10 === 0) await new Promise(res => setTimeout(res, 10));
+ }
+                document.getElementById('conn-status').innerText = "[送信完了!]";
+ document.getElementById('conn-status').style.color = "green";
+            }
+        }
+
+        document.getElementById('connect-btn').addEventListener('click', () => {
+            const targetNumId = document.getElementById('target-peer-id').value.trim();
+            if (targetNumId && peer) {
+                document.getElementById('conn-status').innerText = "[接続中...]";
+                document.getElementById('conn-status').style.color = "orange";
+           
+      const conn = peer.connect(ID_PREFIX + targetNumId, { reliable: true });
+                setupConnection(conn);
+            }
+        });
+ initOnlinePeer();
+
+        function collectWeaponsState() {
+            let state = {
+                t1: {
+                    rx: turret1List.turrets[0] ?
+ turret1List.turrets[0].rotation.x : 0,
+                    cl: turret1List.carriagesL[0] ?
+ turret1List.carriagesL[0].rotation.z : 0,
+                    cr: turret1List.carriagesR[0] ?
+ turret1List.carriagesR[0].rotation.z : 0
+                },
+                t2: {
+                    rx: turret2List.turrets[0] ?
+ turret2List.turrets[0].rotation.x : 0,
+                    cl: turret2List.carriagesL[1] ?
+ turret2List.carriagesL[1].rotation.z : (turret2List.carriagesL[0] ? turret2List.carriagesL[0].rotation.z : 0),
+                    cr: turret2List.carriagesR[1] ?
+ turret2List.carriagesR[1].rotation.z : (turret2List.carriagesR[0] ? turret2List.carriagesR[0].rotation.z : 0)
+                },
+                t3: {
+                    rx: turret3List.turrets[0] ?
+ turret3List.turrets[0].rotation.x : 0,
+                    cl: turret3List.carriagesL[2] ?
+ turret3List.carriagesL[2].rotation.z : (turret3List.carriagesL[0] ? turret3List.carriagesL[0].rotation.z : 0),
+                    cr: turret3List.carriagesR[2] ?
+ turret3List.carriagesR[2].rotation.z : (turret3List.carriagesR[0] ? turret3List.carriagesR[0].rotation.z : 0)
+                },
+                aa: {
+                    bx: aaMountsList.basesL[0] ?
+ aaMountsList.basesL[0].rotation.x : (aaMountsList.basesR[0] ? aaMountsList.basesR[0].rotation.x : 0),
+                    bl: aaMountsList.barrelsL[0] ?
+ aaMountsList.barrelsL[0].rotation.z : 0,
+                    br: aaMountsList.barrelsR[0] ?
+ aaMountsList.barrelsR[0].rotation.z : 0
+                },
+                ts: tripleSingleList.items.map(item => item.rotation.z),
+                dr: {
+                    dx: derrickList.derrick[0] ?
+ derrickList.derrick[0].rotation.x : 0,
+                    wz: derrickList.wires[0] ?
+ derrickList.wires[0].scale.z : 1.0
+                }
+            };
+ return state;
+        }
+
+        function applyRemoteWeaponsState(state) {
+            if (!state) return;
+ if (state.t1) {
+                turret1List.turrets.forEach(t => t.rotation.x = state.t1.rx);
+ turret1List.carriagesL.forEach(c => c.rotation.z = state.t1.cl);
+                turret1List.carriagesR.forEach(c => c.rotation.z = state.t1.cr);
+ }
+            if (state.t2) {
+                turret2List.turrets.forEach(t => t.rotation.x = state.t2.rx);
+ turret2List.carriagesL.forEach(c => c.rotation.z = state.t2.cl);
+                turret2List.carriagesR.forEach(c => c.rotation.z = state.t2.cr);
+ }
+            if (state.t3) {
+                turret3List.turrets.forEach(t => t.rotation.x = state.t3.rx);
+ turret3List.carriagesL.forEach(c => c.rotation.z = state.t3.cl);
+                turret3List.carriagesR.forEach(c => c.rotation.z = state.t3.cr);
+ }
+            if (state.aa) {
+                aaMountsList.basesL.forEach(b => b.rotation.x = state.aa.bx);
+ aaMountsList.basesR.forEach(b => b.rotation.x = state.aa.bx);
+                aaMountsList.barrelsL.forEach(bar => bar.rotation.z = state.aa.bl);
+                aaMountsList.barrelsR.forEach(bar => bar.rotation.z = state.aa.br);
+ }
+            if (state.ts && Array.isArray(state.ts)) {
+                tripleSingleList.items.forEach((item, idx) => {
+                    if (state.ts[idx] !== undefined) {
+                        item.rotation.z = state.ts[idx];
+               
+      }
+                });
+ }
+            if (state.dr) {
+                derrickList.derrick.forEach(d => d.rotation.x = state.dr.dx);
+ derrickList.wires.forEach(w => w.scale.z = state.dr.wz);
+            }
+        }
+
+        // --- 3Dモデル読み込み機能 ---
+        function parseAndSetupModel(gltf) {
+            if (現在のモデル) シーン.remove(現在のモデル);
+ 現在のモデル = gltf.scene;
+
+            flightGroup = null;
+            propellerMesh = null;
+            stickMesh = null;
+            rightGuns = [];
+            leftGuns = [];
+ // 最上型武装要素のリセット
+            turret1List = { turrets: [], carriagesL: [], carriagesR: [] };
+ turret2List = { turrets: [], carriagesL: [], carriagesR: [] };
+            turret3List = { turrets: [], carriagesL: [], carriagesR: [] };
+            aaMountsList = { basesL: [], basesR: [], barrelsL: [], barrelsR: [] };
+            tripleSingleList = { items: [] };
+            derrickList = { derrick: [], wires: [], baseWireScaleZ: 1.0 };
+
+            t1Vel = 0; t2Vel = 0; t3Vel = 0;
+            t1cLVel = 0; t1cRVel = 0; t2cLVel = 0; t2cRVel = 0; t3cLVel = 0; t3cRVel = 0;
+            aaBaseVel = 0; aaBarrelVel = 0;
+            tripleSingleVel = 0;
+            derrickVel = 0;
+
+            bulletProjectiles.forEach(b => シーン.remove(b.mesh));
+            bulletProjectiles = [];
+            propRPM = 0;
+ flightVelocity.set(0, 0, 0);
+
+            // 黒潰れ・裏返り対策および飛行構成要素・機銃ダミー・最上型武装の検出
+            現在のモデル.traverse((node) => {
+                if (node.name.includes('scene_8glb') || node.name === 'scene_8glb') {
+                    flightGroup = node;
+                }
+                if (node.name.includes('プロペラ')) {
+    
+                 propellerMesh = node;
+                }
+                if (node.name.includes('操縦桿')) {
+                    stickMesh = node;
+                    initialStickRot.copy(node.rotation);
+      
+          }
+                if (node.name.includes('右機銃ダミー')) {
+                    rightGuns.push(node);
+                }
+                if (node.name.includes('左機銃ダミー')) {
+                  
+   leftGuns.push(node);
+                }
+
+                // 最上型武装名パーツの抽出・初期基準角の保持と分類
+                if (node.name.includes('1番砲塔')) {
+                    if (node.userData.baseRotX === undefined) node.userData.baseRotX = node.rotation.x;
+                    turret1List.turrets.push(node);
+ 
+                }
+                if (node.name.includes('1番砲架L')) {
+                    if (node.userData.baseRotZ === undefined) node.userData.baseRotZ = node.rotation.z;
+ turret1List.carriagesL.push(node);
+                }
+                if (node.name.includes('1番砲架R')) {
+                    if (node.userData.baseRotZ === undefined) node.userData.baseRotZ = node.rotation.z;
+ turret1List.carriagesR.push(node);
+                }
+
+                if (node.name.includes('2番砲塔')) {
+                    if (node.userData.baseRotX === undefined) node.userData.baseRotX = node.rotation.x;
+ turret2List.turrets.push(node);
+                }
+                if (node.name.includes('2番砲架L')) {
+                    if (node.userData.baseRotZ === undefined) node.userData.baseRotZ = node.rotation.z;
+ turret2List.carriagesL.push(node);
+                }
+                if (node.name.includes('2番砲架R')) {
+                    if (node.userData.baseRotZ === undefined) node.userData.baseRotZ = node.rotation.z;
+ turret2List.carriagesR.push(node);
+                }
+
+                if (node.name.includes('3番砲塔')) {
+                    if (node.userData.baseRotX === undefined) node.userData.baseRotX = node.rotation.x;
+ turret3List.turrets.push(node);
+                }
+                if (node.name.includes('3番砲架L')) {
+                    if (node.userData.baseRotZ === undefined) node.userData.baseRotZ = node.rotation.z;
+ turret3List.carriagesL.push(node);
+                }
+                if (node.name.includes('3番砲架R')) {
+                    if (node.userData.baseRotZ === undefined) node.userData.baseRotZ = node.rotation.z;
+ turret3List.carriagesR.push(node);
+                }
+
+                if (node.name.includes('2高角砲座L') || node.name.includes('1高角砲座L')) {
+                    if (node.userData.baseRotX === undefined) node.userData.baseRotX = node.rotation.x;
+ aaMountsList.basesL.push(node);
+                }
+                if (node.name.includes('2高角砲座R') || node.name.includes('1高角砲座R')) {
+                    if (node.userData.baseRotX === undefined) node.userData.baseRotX = node.rotation.x;
+ aaMountsList.basesR.push(node);
+                }
+                if (node.name.includes('2高角砲身L') || node.name.includes('1高角砲身L')) {
+                    if (node.userData.baseRotZ === undefined) node.userData.baseRotZ = node.rotation.z;
+ aaMountsList.barrelsL.push(node);
+                }
+                if (node.name.includes('2高角砲身R') || node.name.includes('1高角砲身R')) {
+                    if (node.userData.baseRotZ === undefined) node.userData.baseRotZ = node.rotation.z;
+ aaMountsList.barrelsR.push(node);
+                }
+
+                // 単装1〜9(R/L)、三連1〜7(R/L) のいずれかを含むパーツを抽出
+                const n = node.name;
+ const isTargetTripleOrSingle = (
+                    (n.includes('単装') && (n.includes('1') || n.includes('2') || n.includes('3') || n.includes('4') || n.includes('5') || n.includes('6') || n.includes('7') || n.includes('8') || n.includes('9'))) ||
+                    (n.includes('三連') && (n.includes('1') || n.includes('2') || n.includes('3') || n.includes('4') || n.includes('5') || n.includes('6') || n.includes('7')))
+                );
+ if (isTargetTripleOrSingle) {
+                    if (node.userData.baseRotZ === undefined) node.userData.baseRotZ = node.rotation.z;
+ tripleSingleList.items.push(node);
+                }
+
+                if (node.name.includes('ﾃﾞﾘｯｸ水平')) {
+                    if (node.userData.baseRotX === undefined) node.userData.baseRotX = node.rotation.x;
+ derrickList.derrick.push(node);
+                }
+                if (node.name.includes('ワイヤー')) {
+                    derrickList.wires.push(node);
+ derrickList.baseWireScaleZ = node.scale.z || 1.0;
+                }
+
+                if (node.isMesh) {
+                    if (node.material) {
+                        node.material.side = THREE.DoubleSide;
+ // 裏面描画による不自然な黒潰れを防止
+                        node.material.needsUpdate = true;
+ }
+                }
+            });
+ // scene_8glbが見つからない場合はルートモデル全体を飛行グループに指定
+            if (!flightGroup) {
+                flightGroup = 現在のモデル;
+ }
+
+            シーン.add(現在のモデル);
+
+            baseRotations.clear();
+            baseFovs.clear();
+            カメラリスト = [デフォルトカメラ];
+            setBaseCameraData(デフォルトカメラ);
+ // ファイル内カメラの検索とFar限界値の調整
+            gltf.scene.traverse((node) => {
+                if (node.isCamera) {
+                    if (node.isPerspectiveCamera) {
+                        node.near = 0.1;
+                   
+      node.far = 1000000;
+                        node.updateProjectionMatrix();
+                    }
+                    カメラリスト.push(node);
+                    setBaseCameraData(node);
+         
+        }
+            });
+ // バウンディングボックスによるデフォルトカメラ位置の調整
+            const box = new THREE.Box3().setFromObject(現在のモデル);
+ if (!box.isEmpty()) {
+                const center = box.getCenter(new THREE.Vector3());
+ const size = box.getSize(new THREE.Vector3());
+                const maxDim = Math.max(size.x, size.y, size.z);
+                
+                デフォルトカメラ.near = Math.max(0.01, maxDim / 1000);
+                デフォルトカメラ.far = 1000000;
+ const fov = デフォルトカメラ.fov * (Math.PI / 180);
+                let cameraZ = Math.abs(maxDim / 2 / Math.tan(fov / 2)) * 1.5;
+ デフォルトカメラ.position.set(center.x, center.y + size.y * 0.2, center.z + cameraZ);
+                デフォルトカメラ.lookAt(center);
+                デフォルトカメラ.updateProjectionMatrix();
+                setBaseCameraData(デフォルトカメラ);
+ }
+
+            現在のカメラ番号 = 0;
+            アクティブカメラ = カメラリスト[0];
+ cameraYaw = 0;
+            cameraPitch = 0;
+            updateStatusText();
+        }
+
+        async function parseZipBufferInMemory(zipBuffer) {
+            const zip = await JSZip.loadAsync(zipBuffer);
+ const fileMap = {};
+            let mainModelFileName = null;
+
+            for (const filename of Object.keys(zip.files)) {
+                if (zip.files[filename].dir) continue;
+ const file = zip.files[filename];
+
+                if (filename.endsWith('.glb') || filename.endsWith('.gltf')) {
+                    mainModelFileName = filename;
+ } else {
+                    const blob = await file.async('blob');
+ const blobUrl = URL.createObjectURL(blob);
+                    fileMap[filename] = blobUrl;
+                    fileMap[filename.split('/').pop()] = blobUrl;
+ }
+            }
+
+            if (mainModelFileName) {
+                const modelBuf = await zip.files[mainModelFileName].async('arraybuffer');
+ const manager = new THREE.LoadingManager();
+                manager.setURLModifier((url) => fileMap[url.replace(/^.*[\\\/]/, '')] || url);
+
+                const loader = new GLTFLoader(manager);
+ loader.parse(modelBuf, '', (gltf) => parseAndSetupModel(gltf));
+            }
+        }
+
+        document.getElementById('file-input').addEventListener('change', async (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+
+            currentModelFileName = file.name;
+            const arrayBuffer = await file.arrayBuffer();
+            currentModelBuffer = arrayBuffer.slice(0);
+
+  
+           if (file.name.endsWith('.zip')) {
+                await parseZipBufferInMemory(arrayBuffer);
+            } else {
+                const loader = new GLTFLoader();
+                loader.parse(arrayBuffer, '', (gltf) => parseAndSetupModel(gltf));
+            }
+
+     
+        if (activeConn && activeConn.open) {
+                sendModelToOther();
+            }
+        });
+ // リサイズ処理
+        window.addEventListener('resize', () => {
+            レンダラー.setSize(window.innerWidth, window.innerHeight);
+            カメラリスト.forEach(cam => {
+                if (cam.isPerspectiveCamera) {
+                    cam.aspect = window.innerWidth / window.innerHeight;
+                   
+  cam.updateProjectionMatrix();
+                }
+            });
+        });
+ // --- 弾丸生成用の共通マテリアルとジオメトリ ---
+        const bulletGeo = new THREE.CylinderGeometry(0.05, 0.05, 1.2, 6);
+ bulletGeo.rotateX(Math.PI / 2); // Z方向へ向ける
+        const bulletMat = new THREE.MeshBasicMaterial({ color: 0xffff00 });
+        function createBullet(spawnNode) {
+            const worldPos = new THREE.Vector3();
+ const worldQuat = new THREE.Quaternion();
+            spawnNode.getWorldPosition(worldPos);
+            spawnNode.getWorldQuaternion(worldQuat);
+
+            // ボーンのローカルZ方向ベクトル（+Z）
+            const dir = new THREE.Vector3(0, 0, 1).applyQuaternion(worldQuat).normalize();
+ const mesh = new THREE.Mesh(bulletGeo, bulletMat);
+            mesh.position.copy(worldPos);
+            mesh.quaternion.copy(worldQuat);
+            シーン.add(mesh);
+
+            // 初速 = 機体の速度ベクトル + 前方への弾丸速度
+            const velocity = dir.clone().multiplyScalar(8.0).add(flightVelocity);
+ bulletProjectiles.push({ mesh: mesh, velocity: velocity, life: 120 }); // 約2秒で消滅
+        }
+
+        // --- メインアニメーションループ ---
+        function animate() {
+            requestAnimationFrame(animate);
+ // 水面シェーダーのアニメーション更新
+            water.material.uniforms['time'].value += 1.0 / 60.0;
+ const isFlightCam = アクティブカメラ && (アクティブカメラ.name === 'PerspectiveCamera' || アクティブカメラ.name === 'PerspectiveCamera_2');
+ if (isFlightCam) {
+                // --- Q/E キーによるプロペラ回転数（スロットル）の調整 ---
+                if (キー入力.KeyQ) propRPM = Math.min(1.0, propRPM + 0.005);
+ if (キー入力.KeyE) propRPM = Math.max(0.0, propRPM - 0.005);
+
+                // プロペラをZ軸方向に回転
+                if (propellerMesh) {
+                    propellerMesh.rotation.z += propRPM * 0.8;
+ }
+
+                // --- Shift キー長押しによる機銃発射処理 ---
+                const isShiftPressed = キー入力.ShiftLeft ||
+ キー入力.ShiftRight;
+                if (isShiftPressed && flightGroup) {
+                    shootTimer++;
+ if (shootTimer >= 6) { // 6フレ毎に連射
+                        shootTimer = 0;
+ rightGuns.forEach(gun => createBullet(gun));
+                        leftGuns.forEach(gun => createBullet(gun));
+                        if (rightGuns.length === 0 && leftGuns.length === 0) {
+                            const forwardPos = new THREE.Vector3(0, 0, 2).applyQuaternion(flightGroup.quaternion).add(flightGroup.position);
+ const dummyNode = new THREE.Object3D();
+                            dummyNode.position.copy(forwardPos);
+                            dummyNode.quaternion.copy(flightGroup.quaternion);
+                            createBullet(dummyNode);
+                        }
+                    }
+                }
+
+                // --- 弾丸の更新処理 ---
+                for (let i = bulletProjectiles.length - 1; i >= 0; i--) {
+          
+           const b = bulletProjectiles[i];
+                    b.mesh.position.add(b.velocity);
+                    b.life--;
+ if (b.life <= 0) {
+                        シーン.remove(b.mesh);
+ bulletProjectiles.splice(i, 1);
+                    }
+                }
+
+                // --- WASD キーによる操縦桿操作と機体姿勢変化 ---
+                let targetStickPitch = 0;
+ let targetStickRoll = 0;
+
+                if (キー入力.KeyW) targetStickPitch += 0.3;
+                if (キー入力.KeyS) targetStickPitch -= 0.3;
+                if (キー入力.KeyA) targetStickRoll += 0.3;
+ if (キー入力.KeyD) targetStickRoll -= 0.3;
+
+                currentStickPitch = THREE.MathUtils.lerp(currentStickPitch, targetStickPitch, 0.08);
+                currentStickRoll = THREE.MathUtils.lerp(currentStickRoll, targetStickRoll, 0.08);
+ if (stickMesh) {
+                    stickMesh.rotation.x = initialStickRot.x + currentStickPitch;
+ stickMesh.rotation.z = initialStickRot.z + currentStickRoll;
+                }
+
+                // --- 飛行物理シミュレーション (scene_8glb) ---
+                if (flightGroup) {
+                    const forwardVector = new THREE.Vector3(0, 0, 1).applyQuaternion(flightGroup.quaternion);
+                    const upVector = new THREE.Vector3(0, 1, 0).applyQuaternion(flightGroup.quaternion);
+
+                    const thrust = propRPM * 0.45;
+                    flightVelocity.addScaledVector(forwardVector, thrust * 0.12);
+
+                    flightVelocity.multiplyScalar(0.985);
+                    const speed = flightVelocity.length();
+
+                    const controlEffectiveness = Math.min(1.0, (speed * 1.5) + (propRPM * 0.3));
+                    planePitch = currentStickPitch * 0.02 * controlEffectiveness;
+                    planeRoll = currentStickRoll * 0.03 * controlEffectiveness;
+                    planeYaw = 0;
+                    const deltaRotation = new THREE.Quaternion().setFromEuler(
+                        new THREE.Euler(planePitch, planeYaw, -planeRoll, 'YXZ')
+                    );
+                    flightGroup.quaternion.multiply(deltaRotation);
+
+                    const gravity = new THREE.Vector3(0, -0.015, 0);
+                    const liftCoeff = Math.min(0.015, speed * 0.015);
+                    const liftForce = upVector.clone().multiplyScalar(liftCoeff);
+
+                    flightVelocity.add(liftForce);
+                    flightVelocity.add(gravity);
+
+                    flightGroup.position.add(flightVelocity);
+
+                    flightGroup.getWorldPosition(flightWorldPos);
+                    if (flightWorldPos.y <= -5.0) {
+                        flightGroup.position.y += (-5.0 - flightWorldPos.y);
+                    flightVelocity.y = Math.max(0, flightVelocity.y * 0.2);
+                        flightVelocity.x *= 0.94;
+                        flightVelocity.z *= 0.94;
+
+                        const currentEuler = new THREE.Euler().setFromQuaternion(flightGroup.quaternion, 'YXZ');
+                        currentEuler.z = THREE.MathUtils.lerp(currentEuler.z, 0, 0.1);
+                        currentEuler.x = THREE.MathUtils.lerp(currentEuler.x, 0, 0.05);
+                        flightGroup.quaternion.setFromEuler(currentEuler);
+                    }
+
+                    if (activeConn && activeConn.open) {
+                        activeConn.send({
+                            type: 'SYNC_MOTION',
+                       
+      x: flightGroup.position.x,
+                            y: flightGroup.position.y,
+                            z: flightGroup.position.z,
+                            qx: flightGroup.quaternion.x,
+       
+                      qy: flightGroup.quaternion.y,
+                            qz: flightGroup.quaternion.z,
+                            qw: flightGroup.quaternion.w
+                    
+     });
+                    }
+                }
+            } else {
+                // --- 最上型航空巡洋艦 武装操作ロジック（実艦の速度・慣性・操作方向修正版） ---
+                // 実艦スペック基準（1秒あたりのラジアン変化量：主砲旋回約6°/s = 0.105 rad/s、主砲仰角約5°/s = 0.087 rad/s、高角砲旋回約12°/s = 0.209 rad/s、高角砲仰角約16°/s = 0.279 rad/s、機銃・デリック約3°/s = 0.052 rad/s）を60fpsベースに換算
+                const turretAccel = 0.0012;
+                const turretMaxSpeed = 0.00175;
+                const carriageAccel = 0.0010;
+                const carriageMaxSpeed = 0.00145;
+                const aaBaseAccel = 0.0020;
+                const aaBaseMaxSpeed = 0.00348;
+                const aaBarrelAccel = 0.0025;
+                const aaBarrelMaxSpeed = 0.00465;
+                const tsAccel = 0.0006;
+                const tsMaxSpeed = 0.00087;
+                const derrickAccel = 0.0006;
+                const derrickMaxSpeed = 0.00087;
+
+                let weaponsMoved = false;
+
+                // 1番砲塔（Qで右、Eで左に戻す / Qで右、Eで左に旋回）
+                let t1Input = 0;
+                let t1cLInput = 0;
+                let t1cRInput = 0;
+                if (currentWeaponMode === 1) {
+                    if (キー入力.KeyQ) t1Input += turretAccel;
+                    if (キー入力.KeyE) t1Input -= turretAccel;
+                    if (キー入力.KeyR) t1cLInput -= carriageAccel;
+                    if (キー入力.KeyF) t1cLInput += carriageAccel;
+                    if (キー入力.KeyT) t1cRInput -= carriageAccel;
+                    if (キー入力.KeyG) t1cRInput += carriageAccel;
+                }
+                t1Vel += t1Input;
+                t1Vel = Math.max(-turretMaxSpeed, Math.min(turretMaxSpeed, t1Vel));
+                if (t1Input === 0) t1Vel *= 0.88; // 慣性減衰
+                if (Math.abs(t1Vel) > 0.00001) {
+                    turret1List.turrets.forEach(t => {
+                        const bX = t.userData.baseRotX !== undefined ? t.userData.baseRotX : t.rotation.x;
+                        t.rotation.x = Math.max(bX - 2.6, Math.min(bX + 2.6, t.rotation.x + t1Vel));
+                    });
+                    weaponsMoved = true;
+                }
+
+                t1cLVel += t1cLInput;
+                t1cLVel = Math.max(-carriageMaxSpeed, Math.min(carriageMaxSpeed, t1cLVel));
+                if (t1cLInput === 0) t1cLVel *= 0.88;
+                if (Math.abs(t1cLVel) > 0.00001) {
+                    turret1List.carriagesL.forEach(c => {
+                        const bZ = c.userData.baseRotZ !== undefined ? c.userData.baseRotZ : c.rotation.z;
+                        c.rotation.z = Math.max(bZ - 0.9, Math.min(bZ + 0.1, c.rotation.z + t1cLVel));
+                    });
+                    weaponsMoved = true;
+                }
+
+                t1cRVel += t1cRInput;
+                t1cRVel = Math.max(-carriageMaxSpeed, Math.min(carriageMaxSpeed, t1cRVel));
+                if (t1cRInput === 0) t1cRVel *= 0.88;
+                if (Math.abs(t1cRVel) > 0.00001) {
+                    turret1List.carriagesR.forEach(c => {
+                        const bZ = c.userData.baseRotZ !== undefined ? c.userData.baseRotZ : c.rotation.z;
+                        c.rotation.z = Math.max(bZ - 0.9, Math.min(bZ + 0.1, c.rotation.z + t1cRVel));
+                    });
+                    weaponsMoved = true;
+                }
+
+                // 2番砲塔（Qで右、Eで左に旋回）
+                let t2Input = 0;
+                let t2cLInput = 0;
+                let t2cRInput = 0;
+                if (currentWeaponMode === 2) {
+                    if (キー入力.KeyQ) t2Input += turretAccel;
+                    if (キー入力.KeyE) t2Input -= turretAccel;
+                    if (キー入力.KeyR) t2cLInput -= carriageAccel;
+                    if (キー入力.KeyF) t2cLInput += carriageAccel;
+                    if (キー入力.KeyT) t2cRInput -= carriageAccel;
+                    if (キー入力.KeyG) t2cRInput += carriageAccel;
+                }
+                t2Vel += t2Input;
+                t2Vel = Math.max(-turretMaxSpeed, Math.min(turretMaxSpeed, t2Vel));
+                if (t2Input === 0) t2Vel *= 0.88;
+                if (Math.abs(t2Vel) > 0.00001) {
+                    turret2List.turrets.forEach(t => {
+                        const bX = t.userData.baseRotX !== undefined ? t.userData.baseRotX : t.rotation.x;
+                        t.rotation.x = Math.max(bX - 2.6, Math.min(bX + 2.6, t.rotation.x + t2Vel));
+                    });
+                    weaponsMoved = true;
+                }
+
+                t2cLVel += t2cLInput;
+                t2cLVel = Math.max(-carriageMaxSpeed, Math.min(carriageMaxSpeed, t2cLVel));
+                if (t2cLInput === 0) t2cLVel *= 0.88;
+                if (Math.abs(t2cLVel) > 0.00001) {
+                    turret2List.carriagesL.forEach(c => {
+                        const bZ = c.userData.baseRotZ !== undefined ? c.userData.baseRotZ : c.rotation.z;
+                        c.rotation.z = Math.max(bZ - 0.9, Math.min(bZ + 0.1, c.rotation.z + t2cLVel));
+                    });
+                    weaponsMoved = true;
+                }
+
+                t2cRVel += t2cRInput;
+                t2cRVel = Math.max(-carriageMaxSpeed, Math.min(carriageMaxSpeed, t2cRVel));
+                if (t2cRInput === 0) t2cRVel *= 0.88;
+                if (Math.abs(t2cRVel) > 0.00001) {
+                    turret2List.carriagesR.forEach(c => {
+                        const bZ = c.userData.baseRotZ !== undefined ? c.userData.baseRotZ : c.rotation.z;
+                        c.rotation.z = Math.max(bZ - 0.9, Math.min(bZ + 0.1, c.rotation.z + t2cRVel));
+                    });
+                    weaponsMoved = true;
+                }
+
+                // 3番砲塔（Qで右、Eで左に旋回）
+                let t3Input = 0;
+                let t3cLInput = 0;
+                let t3cRInput = 0;
+                if (currentWeaponMode === 3) {
+                    if (キー入力.KeyQ) t3Input += turretAccel;
+                    if (キー入力.KeyE) t3Input -= turretAccel;
+                    if (キー入力.KeyR) t3cLInput -= carriageAccel;
+                    if (キー入力.KeyF) t3cLInput += carriageAccel;
+                    if (キー入力.KeyT) t3cRInput -= carriageAccel;
+                    if (キー入力.KeyG) t3cRInput += carriageAccel;
+                }
+                t3Vel += t3Input;
+                t3Vel = Math.max(-turretMaxSpeed, Math.min(turretMaxSpeed, t3Vel));
+                if (t3Input === 0) t3Vel *= 0.88;
+                if (Math.abs(t3Vel) > 0.00001) {
+                    turret3List.turrets.forEach(t => {
+                        const bX = t.userData.baseRotX !== undefined ? t.userData.baseRotX : t.rotation.x;
+                        t.rotation.x = Math.max(bX - 2.6, Math.min(bX + 2.6, t.rotation.x + t3Vel));
+                    });
+                    weaponsMoved = true;
+                }
+
+                t3cLVel += t3cLInput;
+                t3cLVel = Math.max(-carriageMaxSpeed, Math.min(carriageMaxSpeed, t3cLVel));
+                if (t3cLInput === 0) t3cLVel *= 0.88;
+                if (Math.abs(t3cLVel) > 0.00001) {
+                    turret3List.carriagesL.forEach(c => {
+                        const bZ = c.userData.baseRotZ !== undefined ? c.userData.baseRotZ : c.rotation.z;
+                        c.rotation.z = Math.max(bZ - 0.9, Math.min(bZ + 0.1, c.rotation.z + t3cLVel));
+                    });
+                    weaponsMoved = true;
+                }
+
+                t3cRVel += t3cRInput;
+                t3cRVel = Math.max(-carriageMaxSpeed, Math.min(carriageMaxSpeed, t3cRVel));
+                if (t3cRInput === 0) t3cRVel *= 0.88;
+                if (Math.abs(t3cRVel) > 0.00001) {
+                    turret3List.carriagesR.forEach(c => {
+                        const bZ = c.userData.baseRotZ !== undefined ? c.userData.baseRotZ : c.rotation.z;
+                        c.rotation.z = Math.max(bZ - 0.9, Math.min(bZ + 0.1, c.rotation.z + t3cRVel));
+                    });
+                    weaponsMoved = true;
+                }
+
+                // 高角砲（Rで下がる、Fで上がるように修正）
+                let aaBaseInput = 0;
+                let aaBarrelInput = 0;
+                if (currentWeaponMode === 4) {
+                    if (キー入力.KeyQ || キー入力.KeyE) {
+                        aaBaseInput += (キー入力.KeyQ ? -aaBaseAccel : aaBaseAccel);
+                    }
+                    if (キー入力.KeyR || キー入力.KeyF) {
+                        aaBarrelInput += (キー入力.KeyR ? -aaBarrelAccel : aaBarrelAccel); // Rで下がる、Fで上がる
+                    }
+                }
+                aaBaseVel += aaBaseInput;
+                aaBaseVel = Math.max(-aaBaseMaxSpeed, Math.min(aaBaseMaxSpeed, aaBaseVel));
+                if (aaBaseInput === 0) aaBaseVel *= 0.85;
+                if (Math.abs(aaBaseVel) > 0.00001) {
+                    aaMountsList.basesL.forEach(b => {
+                        const bX = b.userData.baseRotX !== undefined ? b.userData.baseRotX : b.rotation.x;
+                        b.rotation.x = Math.max(bX - Math.PI, Math.min(bX + Math.PI, b.rotation.x + aaBaseVel));
+                    });
+                    aaMountsList.basesR.forEach(b => {
+                        const bX = b.userData.baseRotX !== undefined ? b.userData.baseRotX : b.rotation.x;
+                        b.rotation.x = Math.max(bX - Math.PI, Math.min(bX + Math.PI, b.rotation.x + aaBaseVel));
+                    });
+                    weaponsMoved = true;
+                }
+
+                aaBarrelVel += aaBarrelInput;
+                aaBarrelVel = Math.max(-aaBarrelMaxSpeed, Math.min(aaBarrelMaxSpeed, aaBarrelVel));
+                if (aaBarrelInput === 0) aaBarrelVel *= 0.85;
+                if (Math.abs(aaBarrelVel) > 0.00001) {
+                    aaMountsList.barrelsL.forEach(bar => {
+                        const bZ = bar.userData.baseRotZ !== undefined ? bar.userData.baseRotZ : bar.rotation.z;
+                        bar.rotation.z = Math.max(bZ - 1.4, Math.min(bZ, bar.rotation.z + aaBarrelVel));
+                    });
+                    aaMountsList.barrelsR.forEach(bar => {
+                        const bZ = bar.userData.baseRotZ !== undefined ? bar.userData.baseRotZ : bar.rotation.z;
+                        bar.rotation.z = Math.max(bZ - 1.4, Math.min(bZ, bar.rotation.z + aaBarrelVel));
+                    });
+                    weaponsMoved = true;
+                }
+
+                // 三連装・単装機銃
+                let tsInput = 0;
+                if (currentWeaponMode === 5) {
+                    if (キー入力.KeyR || キー入力.KeyF) {
+                        tsInput += (キー入力.KeyR ? tsAccel : -tsAccel);
+                    }
+                }
+                tripleSingleVel += tsInput;
+                tripleSingleVel = Math.max(-tsMaxSpeed, Math.min(tsMaxSpeed, tripleSingleVel));
+                if (tsInput === 0) tripleSingleVel *= 0.85;
+                if (Math.abs(tripleSingleVel) > 0.00001) {
+                    tripleSingleList.items.forEach(item => {
+                        const baseZ = item.userData.baseRotZ !== undefined ? item.userData.baseRotZ : item.rotation.z;
+                        item.rotation.z = Math.max(baseZ - 1.2, Math.min(baseZ + 0.3, item.rotation.z + tripleSingleVel));
+                    });
+                    weaponsMoved = true;
+                }
+
+                // デリック・ワイヤー
+                let derrickInput = 0;
+                let wireAction = 0;
+                if (currentWeaponMode === 6) {
+                    if (キー入力.KeyQ || キー入力.KeyE) {
+                        derrickInput += (キー入力.KeyQ ? -derrickAccel : derrickAccel);
+                    }
+                    if (キー入力.KeyR) wireAction = -0.008;
+                    if (キー入力.KeyF) wireAction = 0.008;
+                }
+                derrickVel += derrickInput;
+                derrickVel = Math.max(-derrickMaxSpeed, Math.min(derrickMaxSpeed, derrickVel));
+                if (derrickInput === 0) derrickVel *= 0.85;
+                if (Math.abs(derrickVel) > 0.00001) {
+                    derrickList.derrick.forEach(d => {
+                        const bX = d.userData.baseRotX !== undefined ? d.userData.baseRotX : d.rotation.x;
+                        d.rotation.x = Math.max(bX - 1.5, Math.min(bX + 1.5, d.rotation.x + derrickVel));
+                    });
+                    weaponsMoved = true;
+                }
+                if (wireAction !== 0) {
+                    derrickList.wires.forEach(w => {
+                        w.scale.z = Math.max(0.1, Math.min(w.userData.baseScaleZ || 1.0, w.scale.z + wireAction));
+                    });
+                    weaponsMoved = true;
+                }
+
+                if (weaponsMoved && activeConn && activeConn.open) {
+                    activeConn.send({
+                        type: 'SYNC_WEAPONS',
+                 
+        state: collectWeaponsState()
+                    });
+ }
+            }
+
+            // --- 視点カメラコントロール ---
+            const isShiftPressedForCam = キー入力.ShiftLeft ||
+ キー入力.ShiftRight;
+            if (isShiftPressedForCam && isFlightCam) {
+                // 機銃発射中
+            } else {
+                if (キー入力.ArrowLeft) cameraYaw += rotateSpeed;
+ if (キー入力.ArrowRight) cameraYaw -= rotateSpeed;
+                if (キー入力.ArrowUp) cameraPitch = Math.max(-Math.PI / 2 + 0.05, cameraPitch - rotateSpeed);
+                if (キー入力.ArrowDown) cameraPitch = Math.min(Math.PI / 2 - 0.05, cameraPitch + rotateSpeed);
+            }
+
+            // アクティブなカメラの首（姿勢）を回転
+            if (アクティブカメラ) {
+                const baseRot = baseRotations.get(アクティブカメラ) ||
+ new THREE.Euler(0, 0, 0, 'YXZ');
+                アクティブカメラ.rotation.set(
+                    baseRot.x + cameraPitch,
+                    baseRot.y + cameraYaw,
+                    baseRot.z,
+                    'YXZ'
+           
+      );
+            }
+
+            // UIステータス表示更新
+            updateStatusText();
+ // 描画
+            レンダラー.render(シーン, アクティブカメラ);
+ }
+
+        animate();
+    </script>
+</body>
+</html>
